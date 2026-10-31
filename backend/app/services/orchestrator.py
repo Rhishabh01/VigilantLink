@@ -485,7 +485,7 @@ def compute_final_score(
                 reasons.append(f"Young SSL certificate ({cert_age} days old)")
 
     # Phase 2 Signal: Domain Age (RDAP)
-    domain_age = phase1_result.get("security", {}).get("da")
+    domain_age = external.get("domain_age_days") if external.get("domain_age_days") is not None else external.get("da")
     if domain_age is not None:
         rdap_penalty = 0
         if domain_age < NEWLY_REGISTERED_DAYS:

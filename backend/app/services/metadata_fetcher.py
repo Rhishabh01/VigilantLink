@@ -2,7 +2,7 @@ import httpx
 from bs4 import BeautifulSoup
 from urllib.parse import urljoin, urlparse
 from ..core.logging import get_logger
-from ..utils.url_validator import resolve_and_validate
+from ..utils.url_validator import resolve_and_validate, validate_redirect_target
 
 logger = get_logger("VigilantLink")
 
@@ -14,6 +14,7 @@ async def fetch_metadata(url: str):
 
     SSRF Protection:
       - Pre-validates URL's resolved IP before any outbound connection.
+      - Re-validates every redirect hop via event_hooks to prevent redirect-based SSRF.
     """
     # SSRF check before any outbound request
     is_safe, _, reason = resolve_and_validate(url)
@@ -27,8 +28,24 @@ async def fetch_metadata(url: str):
         "Accept-Language": "en-US,en;q=0.9",
     }
 
+    async def _check_redirect(response: httpx.Response) -> None:
+        """Event hook: re-validate each redirect destination to prevent SSRF via redirect."""
+        if response.is_redirect:
+            next_url = response.headers.get("location", "")
+            if next_url:
+                next_url = str(response.url.join(next_url))
+                if not validate_redirect_target(next_url):
+                    raise httpx.TooManyRedirects(
+                        f"SSRF: redirect to private IP blocked ({next_url[:80]})",
+                        request=response.request,
+                    )
+
     async def _try_fetch():
-        async with httpx.AsyncClient(follow_redirects=True, timeout=3.0) as client:
+        async with httpx.AsyncClient(
+            follow_redirects=True,
+            timeout=3.0,
+            event_hooks={"response": [_check_redirect]},
+        ) as client:
             async with client.stream("GET", url, headers=headers) as response:
                 if response.status_code != 200:
                     return None
