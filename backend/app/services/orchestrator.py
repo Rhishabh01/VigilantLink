@@ -381,6 +381,7 @@ def compute_final_score(
     ssl_error: bool = False,
     gsb_threats: Optional[List[str]] = None,
     gsb_timed_out: bool = False,
+    domain_age_days: Optional[int] = None,
 ) -> Tuple[int, str, bool, List[str]]:
     """
     Phase 2 Final Score — heuristics + RDAP + GSB + PhishTank + OpenPhish + uncertainty penalty.
@@ -485,7 +486,13 @@ def compute_final_score(
                 reasons.append(f"Young SSL certificate ({cert_age} days old)")
 
     # Phase 2 Signal: Domain Age (RDAP)
-    domain_age = external.get("domain_age_days") if external.get("domain_age_days") is not None else external.get("da")
+    # Prefer the external result when present, otherwise reuse the RDAP value
+    # fetched during Phase 1 so both phases score the same evidence.
+    domain_age = external.get("domain_age_days")
+    if domain_age is None:
+        domain_age = external.get("da")
+    if domain_age is None:
+        domain_age = domain_age_days
     if domain_age is not None:
         rdap_penalty = 0
         if domain_age < NEWLY_REGISTERED_DAYS:
@@ -791,6 +798,7 @@ async def run_phase2(url: str, phase1_result: Dict[str, Any]) -> Dict[str, Any]:
         ssl_error=phase1_result["security"].get("ssl_error", False),
         gsb_threats=phase1_result["security"].get("gsb_threats", []),
         gsb_timed_out=phase1_result["security"].get("gsb_timed_out", False),
+        domain_age_days=phase1_result["security"].get("da"),
     )
 
     # Determine threat type (external threats override heuristic-only threats)
@@ -812,7 +820,7 @@ async def run_phase2(url: str, phase1_result: Dict[str, Any]) -> Dict[str, Any]:
             "vendor_flags": vf,
             "total_vendors": tv,
             "ssl_cert_age_days": external.get("ssl_cert_age_days"),
-            
+            "domain_age_days": phase1_result["security"].get("da"),
             "risk_score": risk_score,
             "suspicious_redirects": len(hops) > MAX_REDIRECT_HOPS_FREE and not _all_hops_within_google(hops, final_url),
             "typosquatting_detected": heuristics.get("typosquatting_detected", False),

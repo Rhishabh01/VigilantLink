@@ -32,7 +32,7 @@ from .services.browser_pool import browser_pool
 from .services.redis_cache import RedisCache
 from .services.request_collapser import request_collapser
 from .middleware.rate_limiter import SessionRateLimiter
-from .core.constants import SCREENSHOT_TIMEOUT_S
+from .core.constants import SCREENSHOT_TIMEOUT_S, VERDICT_YELLOW_THRESHOLD
 
 # Standardized Logging
 setup_logging()
@@ -248,6 +248,53 @@ app.add_middleware(
 # Phase 1: Instant Analysis (≤500ms)
 # ============================================================
 
+def _build_stage1_response(
+    request_id: str, url_str: str, phase1: Dict[str, Any]
+) -> Dict[str, Any]:
+    """Build the compact stage-1 wire format from a Phase 1 result."""
+    metadata = phase1.get("metadata") or {}
+    sec = phase1["security"]
+    return {
+        "s": 1,
+        "id": request_id,
+        "url": url_str,
+        "furl": phase1["final_url"],
+        "hops": [{"u": h["url"], "c": h["status_code"]} for h in phase1["hops"]],
+        "t": metadata.get("title"),
+        "d": metadata.get("description"),
+        "img": metadata.get("image_url"),
+        "fav": metadata.get("favicon_url"),
+        "ss": None,
+        "sec": {
+            "safe": sec["is_safe"],
+            "v": sec["verdict"],
+            "rs": sec["risk_score"],
+            "tt": sec["threat_type"],
+            "vf": sec["vendor_flags"],
+            "tv": sec["total_vendors"],
+            "age": sec.get("ssl_cert_age_days"),
+            "sr": sec["suspicious_redirects"],
+            "ts": sec["typosquatting_detected"],
+            "da": sec.get("da"),
+            "r": sec["reasons"],
+        },
+        "ms": phase1["duration_ms"],
+    }
+
+
+def _incomplete_preliminary_security(sec: Dict[str, Any]) -> Dict[str, Any]:
+    """Fail closed when deep analysis did not complete for a preliminary-Safe URL."""
+    result = dict(sec)
+    if result.get("safe") and result.get("v") == "green":
+        result["safe"] = False
+        result["v"] = "yellow"
+        result["rs"] = max(result.get("rs", 0), VERDICT_YELLOW_THRESHOLD)
+        result["r"] = list(result.get("r") or []) + [
+            "Deep scan incomplete — preliminary Safe result not confirmed"
+        ]
+    return result
+
+
 @app.post("/analyze")
 async def analyze_link(request: Request, body: AnalyzeRequest) -> dict:
     try:
@@ -293,7 +340,15 @@ async def analyze_link(request: Request, body: AnalyzeRequest) -> dict:
         # Check partial cache — return stage 1 instantly + re-trigger phase 2
         cached_partial = await redis_cache.get_partial(canonical)
         if cached_partial:
-            request_id = cached_partial.get("request_id", generate_request_id())
+            # Reuse the request id that is returned to the extension so the
+            # Phase 2 result is stored under the same id that is being polled.
+            cached_id = cached_partial.get("id")
+            request_id = cached_id or cached_partial.get("request_id")
+            if not request_id:
+                request_id = generate_request_id()
+            if cached_id != request_id:
+                cached_partial["id"] = request_id
+                await redis_cache.set_partial(canonical, cached_partial)
             # Check if deep scan already completed
             pending = await redis_cache.get_pending(request_id)
             if pending:
@@ -304,8 +359,12 @@ async def analyze_link(request: Request, body: AnalyzeRequest) -> dict:
                 # Stale cache from old extension version — re-run Phase 1
                 logger.info(f"[PHASE1] Re-running for stale cache entry")
                 phase1_raw = await run_phase1(url_str)
+                cached_partial = _build_stage1_response(request_id, url_str, phase1_raw)
+                await redis_cache.set_partial(
+                    canonical, {**cached_partial, "_phase1_raw": phase1_raw}
+                )
             asyncio.create_task(
-                _run_phase2_background(request_id, canonical, phase1_raw)
+                _run_phase2_background(request_id, canonical, phase1_raw, url_str)
             )
             return cached_partial
 
@@ -323,33 +382,8 @@ async def analyze_link(request: Request, body: AnalyzeRequest) -> dict:
         # Build stage 1 response
         metadata = phase1.get("metadata") or {}
         sec = phase1["security"]
-        
-        stage1_response: Dict[str, Any] = {
-            "s": 1,
-            "id": request_id,
-            "url": url_str,
-            "furl": phase1["final_url"],
-            "hops": [{"u": h["url"], "c": h["status_code"]} for h in phase1["hops"]],
-            "t": metadata.get("title"),
-            "d": metadata.get("description"),
-            "img": metadata.get("image_url"),
-            "fav": metadata.get("favicon_url"),
-            "ss": None,
-            "sec": {
-                "safe": sec["is_safe"],
-                "v": sec["verdict"],
-                "rs": sec["risk_score"],
-                "tt": sec["threat_type"],
-                "vf": sec["vendor_flags"],
-                "tv": sec["total_vendors"],
-                "age": sec.get("ssl_cert_age_days"),
-                "sr": sec["suspicious_redirects"],
-                "ts": sec["typosquatting_detected"],
-                "da": sec.get("da"),
-                "r": sec["reasons"],
-            },
-            "ms": phase1["duration_ms"],
-        }
+
+        stage1_response = _build_stage1_response(request_id, url_str, phase1)
 
         # Cache partial result
         await redis_cache.set_partial(canonical, {**stage1_response, "_phase1_raw": phase1})
@@ -385,12 +419,12 @@ async def analyze_link(request: Request, body: AnalyzeRequest) -> dict:
                     "fav": metadata.get("favicon_url"),
                     "ss": None,
                     "p3": "skipped (server load)",
-                    "sec": stage1_response["sec"],
+                    "sec": _incomplete_preliminary_security(stage1_response["sec"]),
                     "ms": phase1["duration_ms"],
                 }
                 asyncio.create_task(redis_cache.set_pending(request_id, stage2_bypass))
             else:
-                task = asyncio.create_task(_run_phase2_background(request_id, canonical, phase1))
+                task = asyncio.create_task(_run_phase2_background(request_id, canonical, phase1, url_str))
                 background_tasks.add(task)
                 task.add_done_callback(background_tasks.discard)
             logger.info(f"Phase 1 complete in {phase1['duration_ms']}ms (id={request_id}). Deep scan triggered.")
@@ -413,12 +447,12 @@ async def analyze_link(request: Request, body: AnalyzeRequest) -> dict:
                         "fav": metadata.get("favicon_url"),
                         "ss": None,
                         "p3": "skipped (server load)",
-                        "sec": stage1_response["sec"],
+                        "sec": _incomplete_preliminary_security(stage1_response["sec"]),
                         "ms": phase1["duration_ms"],
                     }
                     asyncio.create_task(redis_cache.set_pending(request_id, stage2_bypass))
                 else:
-                    task = asyncio.create_task(_run_phase2_background(request_id, canonical, phase1))
+                    task = asyncio.create_task(_run_phase2_background(request_id, canonical, phase1, url_str))
                     background_tasks.add(task)
                     task.add_done_callback(background_tasks.discard)
                 logger.info(f"Phase 1 complete in {phase1['duration_ms']}ms (id={request_id}). Safe link — no OG image, triggering screenshot.")
@@ -480,19 +514,24 @@ MAX_BACKGROUND_TASKS = 100
 background_tasks = set()
 
 async def _run_phase2_background(
-    request_id: str, canonical_url: str, phase1: Dict[str, Any]
+    request_id: str,
+    canonical_url: str,
+    phase1: Dict[str, Any],
+    original_url: Optional[str] = None,
 ) -> None:
     """
     Background task: runs Phase 2 deep scans and stores result for polling.
     """
+    original_url = original_url or canonical_url
     logger.info(f"[PHASE2] Background scan started: {request_id}")
     stage2_response = None
     screenshot_base64 = None
     phase2 = None
     
     try:
-        # 1. Run Phase 2 Intelligence
-        phase2 = await run_phase2(canonical_url, phase1)
+        # 1. Run Phase 2 Intelligence on the original URL (canonicalization is
+        # only a cache/dedup concern, never an analysis input).
+        phase2 = await run_phase2(original_url, phase1)
 
         metadata = phase1.get("metadata")
         final_url = phase1["final_url"]
@@ -503,7 +542,7 @@ async def _run_phase2_background(
         stage2_response = {
             "s": 2,
             "id": request_id,
-            "url": canonical_url,
+            "url": original_url,
             "furl": final_url,
             "hops": [{"u": h["url"], "c": h["status_code"]} for h in phase1["hops"]],
             "t": (metadata or {}).get("title"),
@@ -572,32 +611,36 @@ async def _run_phase2_background(
         # Build failure fallback so polling doesn't hang — use Phase 1 data
         sec1 = phase1.get("security", {})
         metadata = phase1.get("metadata") or {}
+        fallback_sec = _incomplete_preliminary_security({
+            "safe": sec1.get("is_safe", True),
+            "v": sec1.get("verdict", "green"),
+            "rs": sec1.get("risk_score", 0),
+            "tt": sec1.get("threat_type"),
+            "vf": sec1.get("vendor_flags", 0),
+            "tv": sec1.get("total_vendors", 0),
+            "age": sec1.get("ssl_cert_age_days"),
+            "da": sec1.get("da"),
+            "sr": sec1.get("suspicious_redirects", False),
+            "ts": sec1.get("typosquatting_detected", False),
+            "r": list(sec1.get("reasons", [])) + [
+                "Deep scan unavailable — showing preliminary result"
+            ],
+            "gsb": False,
+            "gsbt": None,
+        })
         stage2_response = {
             "s": 2,
             "id": request_id,
-            "url": canonical_url,
-            "furl": phase1.get("final_url", canonical_url),
+            "url": original_url,
+            "furl": phase1.get("final_url", original_url),
             "hops": [{"u": h["url"], "c": h["status_code"]} for h in phase1.get("hops", [])],
             "t": metadata.get("title"),
             "d": metadata.get("description"),
             "img": metadata.get("image_url"),
             "fav": metadata.get("favicon_url"),
             "ss": None,
-            "p3": "done",
-            "sec": {
-                "safe": sec1.get("is_safe", True),
-                "v": sec1.get("verdict", "green"),
-                "rs": sec1.get("risk_score", 0),
-                "tt": sec1.get("threat_type"),
-                "vf": sec1.get("vendor_flags", 0),
-                "tv": sec1.get("total_vendors", 0),
-                "age": sec1.get("ssl_cert_age_days"),
-                "sr": sec1.get("suspicious_redirects", False),
-                "ts": sec1.get("typosquatting_detected", False),
-                "r": sec1.get("reasons", []) + ["Deep scan unavailable — showing preliminary result"],
-                "gsb": False,
-                "gsbt": None,
-            },
+            "p3": "failed",
+            "sec": fallback_sec,
             "ms": phase1.get("duration_ms", 0),
         }
     finally:

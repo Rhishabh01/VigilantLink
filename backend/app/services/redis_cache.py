@@ -124,7 +124,9 @@ class RedisCache:
         refreshed_at = float(data.get("refreshed_at", 0))
         age = time.time() - refreshed_at
         if age > SOFT_TTL_S:
-            await self._maybe_trigger_refresh(canonical_url)
+            await self._maybe_trigger_refresh(
+                canonical_url, report.get("url") or canonical_url
+            )
 
         return report
 
@@ -231,7 +233,9 @@ class RedisCache:
     # Background refresh (soft-TTL)
     # ------------------------------------------------------------------
 
-    async def _maybe_trigger_refresh(self, canonical_url: str) -> None:
+    async def _maybe_trigger_refresh(
+        self, canonical_url: str, original_url: Optional[str] = None
+    ) -> None:
         """Acquire a 30s lock and trigger background refresh if lock obtained."""
         if not self._is_connected or not self._redis:
             return
@@ -241,24 +245,29 @@ class RedisCache:
             acquired = await self._redis.set(lock_key, "1", nx=True, ex=30)
             if acquired:
                 logger.info(f"Soft-TTL expired, triggering background refresh")
-                asyncio.create_task(self._background_refresh(canonical_url))
+                asyncio.create_task(
+                    self._background_refresh(canonical_url, original_url or canonical_url)
+                )
         except redis.RedisError as e:
             logger.error(f"Redis refresh lock failed: {e}")
 
-    async def _background_refresh(self, canonical_url: str) -> None:
+    async def _background_refresh(
+        self, canonical_url: str, original_url: Optional[str] = None
+    ) -> None:
         """Re-run Phase 1+2 and update cache in background."""
         # Import here to avoid circular dependency
         from .orchestrator import run_phase1, run_phase2
+        analysis_url = original_url or canonical_url
         try:
-            p1 = await run_phase1(canonical_url)
-            p2 = await run_phase2(canonical_url, p1)
+            p1 = await run_phase1(analysis_url)
+            p2 = await run_phase2(analysis_url, p1)
 
             metadata = p1.get("metadata") or {}
             sec2 = p2["security"]
             stage2 = {
                 "s": 2,
                 "id": "refresh",
-                "url": canonical_url,
+                "url": analysis_url,
                 "furl": p1["final_url"],
                 "hops": [{"u": h["url"], "c": h["status_code"]} for h in p1["hops"]],
                 "t": metadata.get("title"),
